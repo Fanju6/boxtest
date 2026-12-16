@@ -1,0 +1,64 @@
+name: Build NetProxy Manager APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'netproxy-manager-build-ready.zip'
+      - 'app/**'
+      - 'gradle/**'
+      - '*.gradle.kts'
+      - 'gradlew'
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare source
+        run: |
+          if [ -f netproxy-manager-build-ready.zip ]; then
+            mkdir -p project
+            unzip -q netproxy-manager-build-ready.zip -d project
+          elif [ -f gradlew ] && [ -f app/build.gradle.kts ]; then
+            mkdir -p project
+            git archive HEAD | tar -x -C project
+          else
+            echo "::error::Upload netproxy-manager-build-ready.zip to the repository root"
+            exit 1
+          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-36.1' 'build-tools;36.0.0' 'platform-tools'
+      - name: Generate test signing key
+        working-directory: project
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -keystore debug.keystore -storetype JKS -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
+          fi
+      - name: Build APK
+        working-directory: project
+        run: bash ./gradlew :app:assembleDebug --no-daemon --stacktrace
+      - name: Verify APK
+        run: |
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose project/app/build/outputs/apk/debug/app-debug.apk
+          cp project/app/build/outputs/apk/debug/app-debug.apk NetProxy-Manager.apk
+          sha256sum NetProxy-Manager.apk > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetProxy-Manager-APK
+          path: |
+            NetProxy-Manager.apk
+            SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Publish direct APK download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "netproxy-apk-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" NetProxy-Manager.apk SHA256SUMS.txt --target "$GITHUB_SHA" --title "NetProxy Manager test build ${GITHUB_RUN_NUMBER}" --notes "Debug-signed test build from AI Studio source." --prerelease
