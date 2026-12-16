@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'netproxy-manager-20*.zip'
       - 'netproxy-manager-build-ready*.zip'
       - '.github/workflows/netproxy-apk.yml'
       - 'app/**'
@@ -21,8 +22,16 @@ jobs:
       - name: Prepare source
         run: |
           shopt -s nullglob
-          archives=(netproxy-manager-build-ready*.zip)
+          archives=(netproxy-manager-20*.zip)
+          if (( ${#archives[@]} > 0 )); then
+            latest="$(printf '%s\n' "${archives[@]}" | sort | tail -1)"
+            archives=("$latest")
+          else
+            archives=(netproxy-manager-build-ready*.zip)
+          fi
           if (( ${#archives[@]} == 1 )); then
+            echo "Building source archive: ${archives[0]}"
+            sha256sum "${archives[0]}"
             mkdir -p project
             unzip -q "${archives[0]}" -d project
           elif [ -f gradlew ] && [ -f app/build.gradle.kts ]; then
