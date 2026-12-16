@@ -1,0 +1,160 @@
+name: Latest Go and NDK comparison
+
+on:
+  push:
+    paths:
+      - '.github/workflows/latest.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: 6b91b2e45340b073be0ba12f2826d0c75775aea2
+  BOX_VERSION: 1.15.0-beta.1-reF1nd
+  GO_VERSION: 1.27.5
+  BASE_TAGS: with_quic,with_utls,with_clash_api,badlinkname,tfogo_checklinkname0,with_ebpf
+  GOTOOLCHAIN: local
+  GOARM64: v8.0
+
+jobs:
+  build:
+    name: ${{ matrix.variant.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - { name: E-go1275-r29-api35, cgo: '1', tailscale: 'false', api: '35', ndk: r29, archive: android-ndk-r29-linux.zip, sha1: 87e2bb7e9be5d6a1c6cdf5ec40dd4e0c6d07c30b }
+          - { name: F-r30-api30, cgo: '1', tailscale: 'false', api: '30', ndk: r30, archive: android-ndk-r30-linux.zip, sha1: 5107f898313790e449e87eee2183d9a20602dee9 }
+          - { name: G-r30-api35, cgo: '1', tailscale: 'false', api: '35', ndk: r30, archive: android-ndk-r30-linux.zip, sha1: 5107f898313790e449e87eee2183d9a20602dee9 }
+          - { name: H-r30-api37, cgo: '1', tailscale: 'false', api: '37', ndk: r30, archive: android-ndk-r30-linux.zip, sha1: 5107f898313790e449e87eee2183d9a20602dee9 }
+          - { name: I-r31-beta1-max, cgo: '1', tailscale: 'false', api: 'max', ndk: r31-beta1, archive: android-ndk-r31-beta1-linux-x86_64.zip, sha1: 2447e89ff0cba8cfd78a8d9cc5030a8fb9c20c40 }
+    steps:
+      - name: Checkout pinned upstream
+        uses: actions/checkout@v7
+        with:
+          repository: reF1nd/sing-box
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Setup pinned Android NDK
+        shell: bash
+        env:
+          NDK_ARCHIVE: ${{ matrix.variant.archive }}
+          NDK_SHA1: ${{ matrix.variant.sha1 }}
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --silent --show-error "https://dl.google.com/android/repository/$NDK_ARCHIVE" -o "$RUNNER_TEMP/ndk.zip"
+          echo "$NDK_SHA1  $RUNNER_TEMP/ndk.zip" | sha1sum -c -
+          mkdir -p "$RUNNER_TEMP/ndk"
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP/ndk"
+          ndk=$(find "$RUNNER_TEMP/ndk" -mindepth 1 -maxdepth 1 -type d -name 'android-ndk-*' -print -quit)
+          test -n "$ndk"
+          echo "NDK_PATH=$ndk" >> "$GITHUB_ENV"
+          cat "$ndk/source.properties" "$ndk/meta/platforms.json"
+          rm "$RUNNER_TEMP/ndk.zip"
+      - name: Build and inspect
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant.name }}
+          CGO_ENABLED: ${{ matrix.variant.cgo }}
+          TAILSCALE: ${{ matrix.variant.tailscale }}
+          API_LEVEL: ${{ matrix.variant.api }}
+          NDK_RELEASE: ${{ matrix.variant.ndk }}
+          GOOS: android
+          GOARCH: arm64
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(go env GOVERSION)" = "go$GO_VERSION"
+          export TAGS="$BASE_TAGS"
+          if [[ "$TAILSCALE" == true ]]; then
+            export TAGS="with_quic,with_utls,with_clash_api,with_tailscale,badlinkname,tfogo_checklinkname0,with_ebpf"
+          fi
+          if [[ "$CGO_ENABLED" == 1 ]]; then
+            if [[ "$API_LEVEL" == max ]]; then
+              API_LEVEL=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["max"])' "$NDK_PATH/meta/platforms.json")
+            fi
+            echo "Native API level: $API_LEVEL"
+            export CC="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${API_LEVEL}-clang"
+            export CXX="${CC}++"
+            "$CC" --version
+            cat "$NDK_PATH/source.properties"
+          fi
+          mkdir -p "$RUNNER_TEMP/report"
+          report="$RUNNER_TEMP/report"
+          start=$(date +%s)
+          make build VERSION="$BOX_VERSION"
+          elapsed=$(( $(date +%s) - start ))
+          test -s sing-box
+          cp sing-box "$report/sing-box"
+          go version -m sing-box | tee "$report/go-build-info.txt"
+          file sing-box | tee "$report/file.txt"
+          "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h -l -S -d -n -W sing-box > "$report/elf.txt"
+          readelf --dyn-syms -W sing-box > "$report/dynamic-symbols.txt"
+          readelf -V -W sing-box > "$report/symbol-versions.txt"
+          sha256sum sing-box > "$report/sha256.txt"
+          raw=$(stat -c %s sing-box)
+          xz_bytes=$(xz -9e -T1 -c sing-box | wc -c)
+          python3 - "$report" "$VARIANT" "$CGO_ENABLED" "$API_LEVEL" "$TAILSCALE" "$raw" "$xz_bytes" "$elapsed" "$TAGS" <<'PY'
+          import json, pathlib, sys, os
+          out, name, cgo, api, tailscale, raw, xz, elapsed, tags = sys.argv[1:]
+          data = dict(variant=name, cgo=int(cgo), api=api, tailscale=tailscale=="true", dhcp=False,
+                      bytes=int(raw), xz_bytes=int(xz), build_seconds=int(elapsed),
+                      tags=tags.split(","), source=os.environ["SOURCE_SHA"], go=os.environ["GO_VERSION"], ndk=os.environ["NDK_RELEASE"])
+          pathlib.Path(out, "result.json").write_text(json.dumps(data, indent=2)+"\n")
+          print(json.dumps(data, indent=2))
+          PY
+          cat "$report/elf.txt"
+      - name: Upload binary and measurement
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ matrix.variant.name }}
+          path: ${{ runner.temp }}/report/
+          retention-days: 7
+          if-no-files-found: error
+
+  summary:
+    name: Compare measurements
+    if: always()
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+      - name: Summarize
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, json, os
+          results = {r["variant"]: r for p in pathlib.Path("results").glob("*/result.json") for r in [json.loads(p.read_text())]}
+          base = {"bytes": 48131024, "xz_bytes": 11268728}
+          lines = ["## Android ARM64 build comparison", "",
+                   "| Variant | NDK | API | Go | Raw bytes | Raw MiB | XZ bytes | XZ MiB | vs previous D |",
+                   "|---|---:|---|---|---:|---:|---:|---:|---:|"]
+          for name in ["E-go1275-r29-api35","F-r30-api30","G-r30-api35","H-r30-api37","I-r31-beta1-max"]:
+              r=results.get(name)
+              if not r:
+                  lines.append(f"| {name} | | | | unavailable | | | | |")
+                  continue
+              delta = f"{(r['bytes']/base['bytes']-1)*100:+.2f}%" if base else "—"
+              lines.append(f"| {name} | {r['ndk']} | {r['api']} | {r['go']} | {r['bytes']:,} | {r['bytes']/1048576:.2f} | {r['xz_bytes']:,} | {r['xz_bytes']/1048576:.2f} | {delta} |")
+          lines += ["", "Previous D: Go 1.27.0 / NDK r29 / API 35, 48,131,024 raw bytes. XZ: xz -9e -T1. No Android runtime or throughput verification."]
+          output="\n".join(lines)+"\n"
+          print(output)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f: f.write(output)
+          pathlib.Path("summary.md").write_text(output)
+          PY
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: comparison-summary
+          path: summary.md
+          retention-days: 7
