@@ -56,15 +56,32 @@ jobs:
       - name: Adapt AI Studio Gradle configuration for CI
         working-directory: project
         run: |
-          # JDK is already installed, so no automatic toolchain resolver is needed.
+          # Use the Kotlin version bundled with AGP 9.1.1.
+          sed -i 's/^kotlin = "2.4.21"/kotlin = "2.2.10"/' gradle/libs.versions.toml
           sed -i '/org.gradle.toolchains.foojay-resolver-convention/d' settings.gradle.kts
-          # This app does not use Firebase, BuildConfig secrets, or Moshi generated adapters.
           sed -i -E '/alias\(libs.plugins.(google.devtools.ksp|secrets|google.services)\)/d' build.gradle.kts app/build.gradle.kts
           sed -i '/^import com.google.gms.googleservices/d; /^secrets {/,/^}/d; /^googleServices {/d; /"ksp"(libs.moshi.kotlin.codegen)/d' app/build.gradle.kts
-          sed -i '/"ksp"(libs.moshi.kotlin.codegen)/d' app/build.gradle.kts
+          # Resolve the Compose compiler plugin directly from Maven Central.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("settings.gradle.kts")
+          s = p.read_text().replace("pluginManagement {", """pluginManagement {
+            resolutionStrategy {
+              eachPlugin {
+                if (requested.id.id == "org.jetbrains.kotlin.plugin.compose") {
+                  useModule("org.jetbrains.kotlin:compose-compiler-gradle-plugin:${requested.version}")
+                }
+              }
+            }""", 1)
+          p.write_text(s)
+          PY
+          # The app uses OkHttp and org.json directly; remove unused Retrofit/Moshi dependencies.
+          sed -i -E '/^[[:space:]]*implementation\(libs\.(converter.moshi|moshi.kotlin|retrofit)\)/d' app/build.gradle.kts
+          echo "Kotlin Compose artifact availability:"
+          curl -sSL --retry 2 -o /dev/null -w 'Maven Central HTTP %{http_code}\n' https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/compose-compiler-gradle-plugin/2.2.10/compose-compiler-gradle-plugin-2.2.10.pom || true
       - name: Build APK
         working-directory: project
-        run: bash ./gradlew :app:assembleDebug --no-daemon --stacktrace
+        run: bash ./gradlew :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace --info
       - name: Verify APK
         run: |
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose project/app/build/outputs/apk/debug/app-debug.apk
