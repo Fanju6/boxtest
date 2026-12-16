@@ -4,7 +4,8 @@ on:
   push:
     branches: [main]
     paths:
-      - 'netproxy-manager-build-ready.zip'
+      - 'netproxy-manager-build-ready*.zip'
+      - '.github/workflows/netproxy-apk.yml'
       - 'app/**'
       - 'gradle/**'
       - '*.gradle.kts'
@@ -19,9 +20,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prepare source
         run: |
-          if [ -f netproxy-manager-build-ready.zip ]; then
+          shopt -s nullglob
+          archives=(netproxy-manager-build-ready*.zip)
+          if (( ${#archives[@]} == 1 )); then
             mkdir -p project
-            unzip -q netproxy-manager-build-ready.zip -d project
+            unzip -q "${archives[0]}" -d project
           elif [ -f gradlew ] && [ -f app/build.gradle.kts ]; then
             mkdir -p project
             git archive HEAD | tar -x -C project
